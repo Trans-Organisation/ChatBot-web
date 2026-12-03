@@ -28,6 +28,7 @@ services:
       - WEB_SITEMAP_URL=${WEB_SITEMAP_URL:-}
       - WEB_INGEST_URLS=${WEB_INGEST_URLS:-}
       - RAG_DISTANCE_THRESHOLD=${RAG_DISTANCE_THRESHOLD:-0.55}
+      - API_SECRET_KEY=${API_SECRET_KEY:-}
       - DATABASE_URL=postgresql://postgres:password@postgres:5432/chatbot_db?schema=public
     depends_on:
       - postgres
