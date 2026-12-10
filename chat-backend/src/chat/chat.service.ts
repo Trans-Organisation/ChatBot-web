@@ -11,6 +11,12 @@ interface ContextSource {
   content: string;
 }
 
+/**
+ * Séparateur entre la réponse affichée et les preuves (citations + source).
+ * Les preuves sont conservées en base pour répondre à « où vois-tu ça ? », mais jamais affichées.
+ */
+const EVIDENCE_MARKER = '\n\n[[PREUVES]]\n';
+
 /** Interrompt le flux normal quand la réponse est déjà construite sans appel au modèle. */
 class SkipGeneration extends Error {}
 
@@ -53,13 +59,15 @@ export class ChatService {
       });
       const formattedHistory = dbMessages.slice(0, -1).slice(-6).map((msg) => ({
         role: msg.sender === 'utilisateur' ? ('user' as const) : ('assistant' as const),
-        content: msg.content,
+        content: msg.content.split(EVIDENCE_MARKER)[0]!,
       }));
 
       // « Où vois-tu ça ? » : on ne relance pas de recherche, on montre le passage
       // sur lequel s'appuyait la réponse précédente (ou on dit honnêtement qu'il n'y en avait pas).
       if (this.isSourceQuestion(content)) {
-        aiReply = this.explainPreviousSource(formattedHistory, content);
+        const previousAnswer =
+          [...dbMessages.slice(0, -1)].reverse().find((msg) => msg.sender !== 'utilisateur')?.content ?? '';
+        aiReply = this.explainPreviousSource(previousAnswer, content);
         throw new SkipGeneration();
       }
 
@@ -169,7 +177,7 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
 - "clarify" : il te manque une précision de l'utilisateur pour répondre (ex. quelle épreuve, quelle année de naissance) ; "answer" contient uniquement ta question de précision, "citations" peut être vide.
 - "citations" : 1 à 3 passages COPIÉS EXACTEMENT, caractère pour caractère, depuis le contexte, qui prouvent chaque information de "answer". Ne reformule jamais une citation.
 - Chaque chiffre, date, heure, distance ou prix de "answer" doit apparaître dans une des citations.
-- "answer" ne contient ni la source, ni les citations, ni « SOURCE n » : elles sont affichées automatiquement.
+- "answer" ne mentionne jamais de source, de nom de document, de citation ni « SOURCE n » : réponds simplement à la question.
 - Si l'information demandée est absente du contexte : {"status": "not_found", "answer": "", "citations": []}.`,
       };
 
@@ -222,7 +230,7 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     });
 
     return {
-      reply: finalReply,
+      reply: finalReply.split(EVIDENCE_MARKER)[0]!,
     };
   }
 
@@ -336,14 +344,15 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
 
     const quotesBlock = citations.map((c) => `> « ${c.quote.replace(/\s+/g, ' ')} »`).join('\n>\n');
     const sourceNames = [...new Set(citations.map((c) => sources[c.index]!.label))].join(', ');
-    const footer = `${quotesBlock}\n\n*Source : ${sourceNames}*`;
+    const footer = `${EVIDENCE_MARKER}${quotesBlock}\n\n*Source : ${sourceNames}*`;
 
     if (unknownNumbers.length > 0) {
       console.warn('[RAG Check] Nombres non justifiés par les citations :', unknownNumbers);
-      return `Voici ce qu'indiquent les documents officiels à ce sujet :\n\n${footer}`;
+      const passages = citations.map((c) => `« ${c.quote.replace(/\s+/g, ' ')} »`).join('\n\n');
+      return `Voici ce qu'indiquent les documents officiels à ce sujet :\n\n${passages}${footer}`;
     }
 
-    return `${answer}\n\n${footer}`;
+    return `${answer}${footer}`;
   }
 
   private eventLabel(discipline: string): string {
@@ -403,18 +412,9 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     );
   }
 
-  private explainPreviousSource(
-    history: Array<{ role: 'user' | 'assistant'; content: string }>,
-    question: string,
-  ): string {
+  private explainPreviousSource(previousAnswer: string, question: string): string {
     const language = this.detectLanguage(question);
-    const previous = [...history].reverse().find((msg) => msg.role === 'assistant')?.content ?? '';
-    const evidence = previous
-      .split('\n')
-      .filter((line) => line.startsWith('>') || line.startsWith('*Source :'))
-      .map((line) => (line.startsWith('*Source :') ? `\n${line}` : line))
-      .join('\n')
-      .trim();
+    const evidence = (previousAnswer.split(EVIDENCE_MARKER)[1] ?? '').trim();
 
     if (evidence) {
       return language === 'en'
