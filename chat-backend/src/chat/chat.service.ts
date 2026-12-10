@@ -7,6 +7,7 @@ import { Mistral } from '@mistralai/mistralai';
 
 interface ContextSource {
   label: string;
+  event: string;
   content: string;
 }
 
@@ -69,8 +70,14 @@ export class ChatService {
       const DISTANCE_THRESHOLD = Number(process.env.RAG_DISTANCE_THRESHOLD ?? 0.55);
       const language = this.detectLanguage(content);
       const languageName = language === 'en' ? 'English' : language === 'es' ? 'Spanish' : 'French';
+      // « 8 ans » ne ressemble pas à « nés en 2016 et 2017 » pour la recherche : on ajoute
+      // les années de naissance possibles pour retrouver les tableaux de catégories.
+      const birthYears = this.birthYearsFromAge(`${content} ${ragQuery}`);
+      const searchQuery = birthYears
+        ? `${ragQuery} (enfant né en ${birthYears.join(' ou ')}, année de naissance, catégories d'âge, épreuve ouverte aux enfants nés entre)`
+        : ragQuery;
       const relevantChunks = await this.vectorService.searchSimilarChunks(
-        ragQuery,
+        searchQuery,
         12,
         discipline,
         DISTANCE_THRESHOLD,
@@ -102,16 +109,20 @@ export class ChatService {
       } else {
         const sources: ContextSource[] = validChunks.map((chunk) => ({
           label: this.sourceLabel(chunk.metadata),
+          event: this.eventLabel(chunk.discipline),
           content: chunk.content,
         }));
         const contextText = sources
-          .map((source, index) => `[SOURCE ${index + 1} | ${source.label}]\n${source.content}`)
+          .map(
+            (source, index) =>
+              `[SOURCE ${index + 1} | Épreuve : ${source.event} | ${source.label}]\n${source.content}`,
+          )
           .join('\n---\n');
 
       const disciplineInstruction =
         discipline === 'general'
           ? `L'utilisateur consulte actuellement le portail général de La Transju' (aucune épreuve spécifique sélectionnée).
-Ne mélange jamais les règlements entre les différentes épreuves. Si la question porte sur un sujet qui dépend de l'épreuve (matériel obligatoire, dates, dossards, barrières horaires, tarifs) sans que l'épreuve soit précisée, demande-lui de préciser son épreuve (La Transju' Trails, La Transju' Cyclo, La Transju' ski de fond ou La Transju' Jeunes).`
+Ne mélange jamais les règlements entre les différentes épreuves. Si la question ne précise pas l'épreuve, déduis-la du sens de la question quand c'est évident (ex. un enfant → courses jeunes) et réponds en nommant clairement l'épreuve concernée ; si plusieurs épreuves du contexte correspondent, réponds pour chacune séparément en les nommant (avec leur date). Ne demande de préciser l'épreuve que si le contexte ne permet vraiment pas de répondre.`
           : `L'utilisateur consulte actuellement la section ${sectionLabel}.
 Priorise les informations de cet événement (${sectionLabel}) en cas de question ambiguë (matériel obligatoire, dates, dossards, barrières horaires, tarifs), et ne mélange jamais les règlements entre les différentes épreuves.`;
 
@@ -144,22 +155,27 @@ RÈGLES DE FIABILITÉ (priorité absolue) :
 5. Si plusieurs sources se contredisent, signale la contradiction au lieu de choisir.
 6. Fais particulièrement attention au nom du document source (ex. Marathon, Trail, Transjurassienne) : n'applique jamais la règle d'une épreuve à une autre épreuve.
 7. Ne confonds jamais le Marathon Franco-Suisse (Reglement-Marathon-Franco-Suisse.pdf) avec le parcours 42 km de La Transju' Trail (Reglement-Trail-2027.pdf). Si la question porte sur « le Marathon », appuie-toi en priorité sur Reglement-Marathon-Franco-Suisse.pdf.
-8. Reste concis et reprends les chiffres, dates et noms tels qu'ils sont écrits.
+8. Chaque source indique son épreuve (« Épreuve : … »). Nomme toujours l'épreuve d'après cette étiquette, jamais d'après une autre source. Une information d'une épreuve ne s'applique jamais à une autre (ex. les courses jeunesse du Marathon Franco-Suisse ne sont pas La Transju' Jeunes).
+8 bis. Reste concis et reprends les chiffres, dates et noms tels qu'ils sont écrits.
 9. L'historique de conversation sert uniquement à comprendre la question. Ce n'est jamais une source : une information présente dans une réponse précédente mais absente du contexte officiel actuel ne doit pas être répétée.
 10. FORMAT : va droit au contenu, sans formule d'appel ni de politesse, en phrases courtes (listes à puces autorisées si utile).
 
-11. Si la réponse dépend d'une information que tu n'as pas (ex. l'année de naissance exacte), présente chaque cas possible tel qu'écrit dans le contexte, ou demande la précision.
+11. Quand l'utilisateur donne un âge, compare les années de naissance des « Calculs vérifiés » aux années de naissance écrites dans le contexte (ex. « nés entre 2009 et 2017 », « nés en 2016 et 2017 ») pour répondre.
+12. Si la réponse dépend d'une information que tu n'as pas (ex. l'année de naissance exacte), présente chaque cas possible tel qu'écrit dans le contexte, ou demande la précision.
 
 FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
-{"found": true|false, "answer": "<ta réponse>", "citations": [{"source": <numéro n de l'étiquette [SOURCE n]>, "quote": "<passage recopié mot pour mot>"}]}
+{"status": "answer" | "clarify" | "not_found", "answer": "<ta réponse ou ta question>", "citations": [{"source": <numéro n de l'étiquette [SOURCE n]>, "quote": "<passage recopié mot pour mot>"}]}
+- "answer" : tu réponds avec des informations du contexte (citations obligatoires).
+- "clarify" : il te manque une précision de l'utilisateur pour répondre (ex. quelle épreuve, quelle année de naissance) ; "answer" contient uniquement ta question de précision, "citations" peut être vide.
 - "citations" : 1 à 3 passages COPIÉS EXACTEMENT, caractère pour caractère, depuis le contexte, qui prouvent chaque information de "answer". Ne reformule jamais une citation.
 - Chaque chiffre, date, heure, distance ou prix de "answer" doit apparaître dans une des citations.
 - "answer" ne contient ni la source, ni les citations, ni « SOURCE n » : elles sont affichées automatiquement.
-- Si l'information demandée est absente du contexte : {"found": false, "answer": "", "citations": []}.`,
+- Si l'information demandée est absente du contexte : {"status": "not_found", "answer": "", "citations": []}.`,
       };
 
       const response = await this.mistral.chat.complete({
-        model: 'mistral-small-latest',
+        // Modèle de rédaction de la réponse (configurable). La reformulation reste sur mistral-small.
+        model: process.env.MISTRAL_CHAT_MODEL ?? 'mistral-medium-latest',
         temperature: 0.0, // 👈 0.0 pour empêcher l'IA d'improviser ou de deviner
         randomSeed: 42, // même question + même contexte => même réponse
         responseFormat: { type: 'json_object' },
@@ -214,22 +230,35 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
    * Pré-calcule l'année de naissance quand l'utilisateur donne un âge (« mon fils a 8 ans »).
    * Les LLM se trompent sur ce type d'arithmétique et ne connaissent pas la date du jour.
    */
-  private buildAgeHint(text: string, today: Date): string {
+  private extractAge(text: string): number | null {
     const match = text.match(/(?<!\d)(\d{1,2})\s*(ans|an|years?\s*old|años|año)\b/i);
-    if (!match) return '';
-    const age = Number(match[1]);
-    if (age < 1 || age > 99) return '';
+    const age = match ? Number(match[1]) : NaN;
+    return age >= 1 && age <= 99 ? age : null;
+  }
 
-    const year = Number(
-      today.toLocaleDateString('en-CA', { timeZone: 'Europe/Paris', year: 'numeric' }),
-    );
+  private currentYear(today = new Date()): number {
+    return Number(today.toLocaleDateString('en-CA', { timeZone: 'Europe/Paris', year: 'numeric' }));
+  }
+
+  /** Années de naissance possibles pour l'âge cité dans la question (anniversaire passé ou non). */
+  private birthYearsFromAge(text: string): [number, number] | null {
+    const age = this.extractAge(text);
+    if (age === null) return null;
+    const year = this.currentYear();
+    return [year - age, year - age - 1];
+  }
+
+  private buildAgeHint(text: string, today: Date): string {
+    const age = this.extractAge(text);
+    if (age === null) return '';
+    const year = this.currentYear(today);
     const edition = currentEdition();
     const afterBirthday = year - age;
     const beforeBirthday = year - age - 1;
     return `\n\nCalculs vérifiés (à utiliser tels quels, ne pas recalculer) :
 - Nous sommes en ${year}. Une personne de ${age} ans est née en ${afterBirthday} si son anniversaire de ${year} est déjà passé, sinon en ${beforeBirthday}.
 - Âge atteint pendant l'année ${edition} : ${edition - afterBirthday} ans si née en ${afterBirthday}, ${edition - beforeBirthday} ans si née en ${beforeBirthday}.
-- Si la date d'anniversaire n'est pas connue, donne les deux années possibles.`;
+- OBLIGATOIRE si l'année de naissance exacte n'est pas donnée : réponds séparément pour les DEUX cas, « s'il est né en ${afterBirthday} : … » puis « s'il est né en ${beforeBirthday} : … », chacun avec la catégorie / distance / horaire correspondant écrit dans le contexte. Ne conclus jamais sur un seul des deux cas.`;
   }
 
   /** Vrai si la réponse est le renvoi « je ne trouve pas, contactez contact@latransju.com ». */
@@ -243,7 +272,7 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
   /**
    * Contrôle anti-invention fait par le code (pas par l'IA) :
    * 1. chaque citation doit exister mot pour mot dans la source annoncée ;
-   * 2. chaque nombre de la réponse doit figurer dans une citation validée (ou dans la question).
+   * 2. chaque nombre de la réponse doit figurer dans un extrait cité (ou dans la question).
    * Si la réponse ne passe pas, on n'affiche que les passages validés du document, sinon le renvoi au contact.
    */
   private buildCheckedReply(
@@ -253,7 +282,7 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     question: string,
   ): string {
     const notFound = this.getFallbackResponse(question, 'not-found');
-    let parsed: { found?: unknown; answer?: unknown; citations?: unknown };
+    let parsed: { status?: unknown; found?: unknown; answer?: unknown; citations?: unknown };
     try {
       parsed = JSON.parse(rawJson);
     } catch {
@@ -262,27 +291,46 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     }
 
     const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
-    if (parsed.found !== true || !answer) return notFound;
+    if (!answer) return notFound;
 
+    // Question de précision : pas de citation nécessaire, mais aucun chiffre inventé.
+    if (parsed.status === 'clarify') {
+      const allowed = new Set(this.extractNumbers(allowedNumbersText));
+      return this.extractNumbers(answer).every((n) => allowed.has(n)) ? answer : notFound;
+    }
+    if (parsed.status !== 'answer' && parsed.found !== true) return notFound;
+
+    // La citation doit exister mot pour mot dans le contexte. On la cherche d'abord dans la source
+    // annoncée, puis dans toutes les autres (le modèle se trompe parfois de numéro de source).
+    const normalizedSources = sources.map((source) => this.normalizeForMatch(source.content));
     const citations = (Array.isArray(parsed.citations) ? parsed.citations : [])
-      .map((c: any) => ({ index: Number(c?.source) - 1, quote: String(c?.quote ?? '').trim() }))
-      .filter(({ index, quote }) => {
-        const source = sources[index];
-        const ok =
-          !!source &&
-          quote.length >= 8 &&
-          this.normalizeForMatch(source.content).includes(this.normalizeForMatch(quote));
-        if (!ok) console.warn('[RAG Check] Citation introuvable dans la source :', quote.slice(0, 120));
-        return ok;
-      });
+      .map((c: any) => {
+        const quote = String(c?.quote ?? '').trim();
+        const announced = Number(c?.source) - 1;
+        const index =
+          quote.length < 8
+            ? -1
+            : normalizedSources[announced] !== undefined &&
+                this.quoteMatches(quote, normalizedSources[announced]!)
+              ? announced
+              : normalizedSources.findIndex((text) => this.quoteMatches(quote, text));
+        if (index < 0) console.warn('[RAG Check] Citation introuvable dans le contexte :', quote.slice(0, 120));
+        return { index, quote };
+      })
+      .filter(({ index }) => index >= 0);
 
     if (citations.length === 0) {
       console.warn('[RAG Check] Aucune citation vérifiable, renvoi au contact.');
       return notFound;
     }
 
+    // Un chiffre est accepté s'il figure dans un extrait que le modèle a effectivement cité
+    // (ex. « 20 janvier » écrit dans le même extrait que la citation), ou dans la question.
+    const citedSources = [...new Set(citations.map((c) => c.index))].map((i) => sources[i]!.content);
     const allowedNumbers = new Set(
-      [...citations.map((c) => c.quote), allowedNumbersText].flatMap((text) => this.extractNumbers(text)),
+      [...citations.map((c) => c.quote), ...citedSources, allowedNumbersText].flatMap((text) =>
+        this.extractNumbers(text),
+      ),
     );
     const unknownNumbers = this.extractNumbers(answer).filter((n) => !allowedNumbers.has(n));
 
@@ -298,6 +346,17 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     return `${answer}\n\n${footer}`;
   }
 
+  private eventLabel(discipline: string): string {
+    const labels: Record<string, string> = {
+      trail: "La Transju' Trails",
+      cyclo: "La Transju' Cyclo",
+      nordique: "La Transju' / Transjurassienne (ski de fond)",
+      jeunes: "La Transju' Jeunes (ski de fond, enfants)",
+      marathon: 'Marathon Franco-Suisse (course à pied, septembre)',
+    };
+    return labels[discipline] ?? "Toutes épreuves de La Transju'";
+  }
+
   private sourceLabel(metadata: any): string {
     return (
       metadata?.fileName ??
@@ -308,15 +367,29 @@ FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
     );
   }
 
+  /**
+   * Forme de comparaison : minuscules, sans accents, uniquement lettres et chiffres.
+   * Insensible à la mise en page des PDF (« 2\nème », doubles espaces, puces, apostrophes).
+   */
   private normalizeForMatch(text: string): string {
     return text
       .toLocaleLowerCase('fr-FR')
       .normalize('NFD')
       .replace(/\p{Diacritic}/gu, '')
-      .replace(/[’‘`´]/g, "'")
-      .replace(/[«»“”"]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  /**
+   * Vrai si la citation est dans le texte normalisé. Si le modèle a recollé plusieurs morceaux
+   * (titre + puce, phrases éloignées, lignes d'un tableau), chaque morceau d'au moins 12 caractères doit y être.
+   */
+  private quoteMatches(quote: string, normalizedSource: string): boolean {
+    if (normalizedSource.includes(this.normalizeForMatch(quote))) return true;
+    const segments = quote
+      .split(/\s*(?:[●•▪]|\.{3}|…|\n|\s-\s)\s*|(?<=[.!?;:])\s+/)
+      .map((segment) => this.normalizeForMatch(segment))
+      .filter((segment) => segment.length >= 12);
+    return segments.length >= 2 && segments.every((segment) => normalizedSource.includes(segment));
   }
 
   /** Nombres d'un texte, « 3,6 » et « 3.6 » considérés identiques ; « 14h00 » donne 14 et 00. */
