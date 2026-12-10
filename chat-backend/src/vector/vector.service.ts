@@ -6,6 +6,7 @@ import {
   normalizeDiscipline,
   resolveDiscipline,
 } from '../ingestion/discipline.util.js';
+import { detectEdition } from '../ingestion/edition.util.js';
 import { Mistral } from '@mistralai/mistralai';
 import fs from 'fs';
 import path from 'path';
@@ -135,6 +136,7 @@ export class VectorService implements OnModuleInit {
           fileName,
           filePath: relativePath,
           discipline,
+          edition: detectEdition(fileName),
           method,
           part: i + 1,
           totalParts: chunks.length,

@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { VectorService } from '../vector/vector.service.js';
 import { WebScraperService } from '../ingestion/web-scraper.service.js';
 import { DISCIPLINE_LABELS, normalizeDiscipline } from '../ingestion/discipline.util.js';
+import { detectEdition, isOutdatedEdition } from '../ingestion/edition.util.js';
 import { Mistral } from '@mistralai/mistralai';
 
 @Injectable()
@@ -48,22 +49,18 @@ export class ChatService {
         content: msg.content,
       }));
 
-      // Si la question est une relance sans nom d'épreuve (ex: "et qu'en est-il des bâtons ?"),
-      // on réinjecte la dernière question utilisateur dans la requête RAG.
-      const mentionsRace = /\b(marathon|semi|trail|transju|transjurassienne|ultra|82|65|42|25|10|5)\b/i.test(
-        content,
-      );
-      const lastUserMessage = [...formattedHistory]
-        .reverse()
-        .find((msg) => msg.role === 'user')?.content;
-      const ragQuery =
-        !mentionsRace && lastUserMessage ? `${lastUserMessage} ${content}` : content;
+      // Réécrit la question en question autonome (résout « et le jeudi ? », « et pour les enfants ? »…)
+      // pour que la recherche ne dépende plus d'une concaténation brute de l'historique.
+      const ragQuery = await this.rewriteQuestion(content, formattedHistory, sectionLabel);
 
       const DISTANCE_THRESHOLD = Number(process.env.RAG_DISTANCE_THRESHOLD ?? 0.55);
       const language = this.detectLanguage(content);
       const languageName = language === 'en' ? 'English' : language === 'es' ? 'Spanish' : 'French';
       const officialUrls = (process.env.WEB_INGEST_URLS ?? '').split(',');
-      const officialPages = await this.webScraper.searchOfficialUrls(officialUrls, ragQuery);
+      const livePages = await this.webScraper.searchOfficialUrls(officialUrls, ragQuery);
+      const officialPages = livePages.filter(
+        (page) => !isOutdatedEdition(detectEdition(page.url, page.title), `${content} ${ragQuery}`),
+      );
       const relevantChunks = await this.vectorService.searchSimilarChunks(
         ragQuery,
         12,
@@ -71,9 +68,18 @@ export class ChatService {
         DISTANCE_THRESHOLD,
       );
 
-      const validChunks = relevantChunks.filter(
-        (chunk) => chunk.distance <= DISTANCE_THRESHOLD || (chunk.fromKeyword && chunk.distance <= 0.72),
-      );
+      const validChunks = relevantChunks
+        .filter(
+          (chunk) => chunk.distance <= DISTANCE_THRESHOLD || (chunk.fromKeyword && chunk.distance <= 0.72),
+        )
+        // Écarte les documents d'éditions passées (ex. « Résultats 2024 ») sauf si la question cite cette année.
+        .filter((chunk) => {
+          const edition =
+            typeof chunk.metadata?.edition === 'number'
+              ? chunk.metadata.edition
+              : detectEdition(chunk.metadata?.url, chunk.metadata?.fileName, chunk.metadata?.title);
+          return !isOutdatedEdition(edition, `${content} ${ragQuery}`);
+        });
       
       console.log(`[RAG Debug] Chunks trouvés:`, relevantChunks.map(c => ({
         distance: c.distance,
@@ -92,7 +98,7 @@ export class ChatService {
       } else {
         const liveContext = officialPages
           .map((page, index) =>
-            `[Page officielle en direct ${index + 1} | ${page.title} | ${page.url}]\n${page.content.slice(0, 6000)}`,
+            `[SOURCE ${index + 1} | ${page.title} | ${page.url}]\n${page.content.slice(0, 6000)}`,
           )
           .join('\n---\n');
         const vectorContext = validChunks
@@ -103,7 +109,7 @@ export class ChatService {
               chunk.metadata?.filePath ??
               chunk.metadata?.source ??
               'document officiel';
-            return `[Extrait indexé ${index + 1} | ${title} | ${source}]\n${chunk.content}`;
+            return `[SOURCE ${officialPages.length + index + 1} | ${title} | ${source}]\n${chunk.content}`;
           })
           .join('\n---\n');
         const contextText = [liveContext, vectorContext].filter(Boolean).join('\n---\n');
@@ -123,12 +129,21 @@ LANGUE DE RÉPONSE OBLIGATOIRE : ${languageName}.
 Réponds entièrement dans cette langue, même si le contexte ou l'historique est dans une autre langue.
 N'utilise jamais le français si LANGUE DE RÉPONSE vaut English ou Spanish.
 Réponds de façon directe et utile, sans traduire les noms propres, URLs, devises ou nombres.
-Tu dois répondre uniquement à partir du contexte officiel fourni dans le dernier message utilisateur.
-Fais particulièrement attention au nom du document source (ex. Marathon, Trail, Transjurassienne) : n'applique jamais la règle d'une épreuve à une autre épreuve.
-En particulier, ne confonds jamais le Marathon Franco-Suisse (Reglement-Marathon-Franco-Suisse.pdf) avec le parcours 42 km de La Transju' Trail (Reglement-Trail-2027.pdf). Si la question porte sur « le Marathon », appuie-toi en priorité sur Reglement-Marathon-Franco-Suisse.pdf (et précise la différence avec le Trail 42 km si les deux apparaissent dans le contexte).
-Si l'information demandée n'est pas présente ou complète dans le contexte, réponds dans la langue de la question avec l'équivalent de :
+RÈGLES DE FIABILITÉ (priorité absolue) :
+1. Réponds uniquement avec des informations écrites explicitement dans le contexte fourni. N'utilise jamais tes connaissances générales.
+2. N'invente, ne déduis et ne complète rien : pas de date, d'heure, de lieu, de prix, de nom, de lien ou de condition qui ne figure pas mot pour mot dans le contexte. Ne combine pas deux extraits pour en tirer une conclusion non écrite.
+3. Si le contexte contient seulement une partie de la réponse, donne uniquement la partie présente et dis clairement ce qui manque, puis invite à contacter l'organisation.
+4. Si une information provient d'un document d'une édition antérieure (année différente de l'édition actuelle), ne la présente pas comme valable pour l'édition actuelle : signale l'année concernée ou ignore-la.
+5. Si plusieurs sources se contredisent, signale la contradiction au lieu de choisir.
+6. Fais particulièrement attention au nom du document source (ex. Marathon, Trail, Transjurassienne) : n'applique jamais la règle d'une épreuve à une autre épreuve.
+7. Ne confonds jamais le Marathon Franco-Suisse (Reglement-Marathon-Franco-Suisse.pdf) avec le parcours 42 km de La Transju' Trail (Reglement-Trail-2027.pdf). Si la question porte sur « le Marathon », appuie-toi en priorité sur Reglement-Marathon-Franco-Suisse.pdf.
+8. Reste concis et reprends les chiffres, dates et noms tels qu'ils sont écrits.
+
+SOURCES : termine ta réponse par une ligne « Source : <nom du document ou URL> » en recopiant le titre/URL de l'étiquette [SOURCE n | titre | url] utilisée. N'écris jamais « Extrait », « SOURCE n » ni un numéro.
+
+Si l'information demandée est totalement absente du contexte, réponds dans la langue de la question avec l'équivalent de :
 "Désolé, je ne trouve pas cette information dans les documents officiels. Pour toute question, n'hésitez pas à contacter l'organisation par e-mail à : contact@latransju.com"
-Ne renvoie pas la réponse de secours si le contexte contient la réponse, même si elle se trouve dans un tableau ou une liste.`,
+Ne renvoie pas cette réponse de secours si le contexte contient la réponse, même si elle se trouve dans un tableau ou une liste.`,
       };
 
       const response = await this.mistral.chat.complete({
@@ -139,7 +154,7 @@ Ne renvoie pas la réponse de secours si le contexte contient la réponse, même
           ...formattedHistory,
           {
             role: 'user' as const,
-            content: `LANGUE DE RÉPONSE : ${languageName}\nQuestion : ${content}\n\nContexte officiel à utiliser :\n${contextText}`,
+            content: `LANGUE DE RÉPONSE : ${languageName}\nQuestion : ${content}${ragQuery !== content ? `\nQuestion reformulée : ${ragQuery}` : ''}\n\nContexte officiel à utiliser :\n${contextText}`,
           },
         ],
       });
@@ -167,6 +182,48 @@ Ne renvoie pas la réponse de secours si le contexte contient la réponse, même
     return {
       reply: aiReply,
     };
+  }
+
+  /**
+   * Transforme la question (souvent une relance courte) en question autonome pour la recherche.
+   * En cas d'échec, on retombe sur la question brute.
+   */
+  private async rewriteQuestion(
+    question: string,
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+    sectionLabel: string,
+  ): Promise<string> {
+    if (history.length === 0) return question;
+
+    try {
+      const transcript = history
+        .slice(-6)
+        .map((msg) => `${msg.role === 'user' ? 'Utilisateur' : 'Assistant'} : ${msg.content.slice(0, 500)}`)
+        .join('\n');
+      const response = await this.mistral.chat.complete({
+        model: 'mistral-small-latest',
+        temperature: 0,
+        maxTokens: 120,
+        messages: [
+          {
+            role: 'system',
+            content: `Tu reformules la dernière question d'un utilisateur en une question autonome, compréhensible sans l'historique, pour une recherche documentaire sur ${sectionLabel}.
+Règles : conserve la langue de la question ; remplace les références implicites (« et le jeudi ? », « et pour eux ? ») par les sujets explicites de la conversation ; n'ajoute aucune information absente de la conversation ; si la question est déjà autonome, recopie-la telle quelle. Réponds uniquement par la question reformulée, sans commentaire.`,
+          },
+          {
+            role: 'user',
+            content: `Historique :\n${transcript}\n\nDernière question : ${question}`,
+          },
+        ],
+      });
+      const rewritten = response.choices?.[0]?.message?.content;
+      if (typeof rewritten === 'string' && rewritten.trim().length > 0 && rewritten.length < 400) {
+        return rewritten.trim();
+      }
+    } catch (error) {
+      console.error('Réécriture de la question impossible, utilisation de la question brute :', error);
+    }
+    return question;
   }
 
   private getFallbackResponse(

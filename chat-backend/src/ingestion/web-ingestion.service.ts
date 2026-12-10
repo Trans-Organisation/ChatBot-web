@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { VectorService } from '../vector/vector.service.js';
 import { resolveDiscipline } from './discipline.util.js';
+import { detectEdition } from './edition.util.js';
 import { splitTextIntoChunks } from './text-chunker.js';
 import { WebScraperService } from './web-scraper.service.js';
 
@@ -104,6 +105,7 @@ export class WebIngestionService implements OnModuleInit {
       url: page.url,
       title: page.title,
       discipline,
+      edition: detectEdition(page.url, page.title),
       contentHash,
       ingestedAt: new Date().toISOString(),
     };
