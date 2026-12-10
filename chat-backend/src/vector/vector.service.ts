@@ -306,7 +306,7 @@ export class VectorService implements OnModuleInit {
     query: string,
     limit = 12,
     disciplineInput?: string,
-    distanceThreshold = Number(process.env.RAG_DISTANCE_THRESHOLD ?? 0.55),
+    _distanceThreshold = Number(process.env.RAG_DISTANCE_THRESHOLD ?? 0.55),
   ): Promise<
     Array<{
       content: string;
@@ -320,27 +320,10 @@ export class VectorService implements OnModuleInit {
     const vectorString = `[${queryEmbedding.join(',')}]`;
     const discipline = normalizeDiscipline(disciplineInput);
 
+    // Dans une section (trail, cyclo, nordique, jeunes), on ne cherche que dans ses documents
+    // et dans les documents généraux : jamais dans ceux d'une autre épreuve.
     if (FILTERABLE_DISCIPLINES.has(discipline)) {
-      const filteredResults = await this.executeHybridSearch(
-        query,
-        vectorString,
-        limit,
-        discipline,
-      );
-      const pertinentCount = filteredResults.filter(
-        (chunk) =>
-          chunk.distance <= distanceThreshold ||
-          (chunk.fromKeyword && chunk.distance <= 0.72),
-      ).length;
-      const bestDistance = filteredResults[0]?.distance ?? 1;
-
-      if (pertinentCount >= 2 && bestDistance <= distanceThreshold) {
-        return filteredResults;
-      }
-
-      this.logger.log(
-        `🔄 Fallback RAG global (discipline=${discipline}, pertinentCount=${pertinentCount}, bestDistance=${bestDistance.toFixed(3)})`,
-      );
+      return this.executeHybridSearch(query, vectorString, limit, discipline);
     }
 
     return this.executeHybridSearch(query, vectorString, limit);

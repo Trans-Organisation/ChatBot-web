@@ -55,11 +55,22 @@ const DISCIPLINE_LABELS: Record<string, string> = {
   jeunes: "La Transju' Jeunes",
 };
 
+function createSessionId(): string {
+  const random =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  return `transju_session_${random}`;
+}
+
 function App({ discipline = 'general' }: AppProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [sessionId, setSessionId] = useState('');
+  // Une conversation par page affichée : le serveur ne voit que l'historique que l'utilisateur voit.
+  // (Avant, l'identifiant était partagé entre toutes les pages via localStorage : des messages
+  // invisibles d'une autre page/section influençaient la réponse.)
+  const [sessionId, setSessionId] = useState(() => createSessionId());
   const [isOpen, setIsOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -78,24 +89,13 @@ function App({ discipline = 'general' }: AppProps) {
   } as CSSProperties;
 
   useEffect(() => {
-    let storedSessionId = localStorage.getItem('chat_session_id');
-    if (!storedSessionId) {
-      storedSessionId = `transju_session_${Date.now()}`;
-      localStorage.setItem('chat_session_id', storedSessionId);
-    }
-    setSessionId(storedSessionId);
-  }, []);
-
-  useEffect(() => {
     if (isOpen) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [messages, loading, isOpen]);
 
   const startNewSession = () => {
-    const newSessionId = `transju_session_${Date.now()}`;
-    localStorage.setItem('chat_session_id', newSessionId);
-    setSessionId(newSessionId);
+    setSessionId(createSessionId());
     setMessages([]);
   };
 

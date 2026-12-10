@@ -1,7 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VectorService } from '../vector/vector.service.js';
-import { WebScraperService } from '../ingestion/web-scraper.service.js';
 import { DISCIPLINE_LABELS, normalizeDiscipline } from '../ingestion/discipline.util.js';
 import { currentEdition, detectEdition, isOutdatedEdition } from '../ingestion/edition.util.js';
 import { Mistral } from '@mistralai/mistralai';
@@ -13,7 +12,6 @@ export class ChatService {
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(VectorService) private readonly vectorService: VectorService,
-    @Inject(WebScraperService) private readonly webScraper: WebScraperService,
   ) {
     const apiKey = process.env.MISTRAL_API_KEY;
     if (!apiKey) {
@@ -44,7 +42,7 @@ export class ChatService {
         where: { sessionId },
         orderBy: { createdAt: 'asc' },
       });
-      const formattedHistory = dbMessages.slice(0, -1).slice(-10).map((msg) => ({
+      const formattedHistory = dbMessages.slice(0, -1).slice(-6).map((msg) => ({
         role: msg.sender === 'utilisateur' ? ('user' as const) : ('assistant' as const),
         content: msg.content,
       }));
@@ -56,11 +54,6 @@ export class ChatService {
       const DISTANCE_THRESHOLD = Number(process.env.RAG_DISTANCE_THRESHOLD ?? 0.55);
       const language = this.detectLanguage(content);
       const languageName = language === 'en' ? 'English' : language === 'es' ? 'Spanish' : 'French';
-      const officialUrls = (process.env.WEB_INGEST_URLS ?? '').split(',');
-      const livePages = await this.webScraper.searchOfficialUrls(officialUrls, ragQuery);
-      const officialPages = livePages.filter(
-        (page) => !isOutdatedEdition(detectEdition(page.url, page.title), `${content} ${ragQuery}`),
-      );
       const relevantChunks = await this.vectorService.searchSimilarChunks(
         ragQuery,
         12,
@@ -88,20 +81,11 @@ export class ChatService {
         preview: c.content.slice(0, 60) + '...',
       })));
       console.log(`[RAG Debug] Chunks valides (<= ${DISTANCE_THRESHOLD}):`, validChunks.length);
-      console.log(`[RAG Debug] Pages officielles en direct:`, officialPages.map((page) => ({
-        score: page.score,
-        url: page.url,
-      })));
 
-      if (officialPages.length === 0 && validChunks.length === 0) {
+      if (validChunks.length === 0) {
         aiReply = this.getFallbackResponse(content, 'not-found');
       } else {
-        const liveContext = officialPages
-          .map((page, index) =>
-            `[SOURCE ${index + 1} | ${page.title} | ${page.url}]\n${page.content.slice(0, 6000)}`,
-          )
-          .join('\n---\n');
-        const vectorContext = validChunks
+        const contextText = validChunks
           .map((chunk, index) => {
             const title = chunk.metadata?.title ?? chunk.metadata?.fileName ?? '';
             const source =
@@ -109,10 +93,9 @@ export class ChatService {
               chunk.metadata?.filePath ??
               chunk.metadata?.source ??
               'document officiel';
-            return `[SOURCE ${officialPages.length + index + 1} | ${title} | ${source}]\n${chunk.content}`;
+            return `[SOURCE ${index + 1} | ${title} | ${source}]\n${chunk.content}`;
           })
           .join('\n---\n');
-        const contextText = [liveContext, vectorContext].filter(Boolean).join('\n---\n');
 
       const disciplineInstruction =
         discipline === 'general'
@@ -151,7 +134,8 @@ RÈGLES DE FIABILITÉ (priorité absolue) :
 6. Fais particulièrement attention au nom du document source (ex. Marathon, Trail, Transjurassienne) : n'applique jamais la règle d'une épreuve à une autre épreuve.
 7. Ne confonds jamais le Marathon Franco-Suisse (Reglement-Marathon-Franco-Suisse.pdf) avec le parcours 42 km de La Transju' Trail (Reglement-Trail-2027.pdf). Si la question porte sur « le Marathon », appuie-toi en priorité sur Reglement-Marathon-Franco-Suisse.pdf.
 8. Reste concis et reprends les chiffres, dates et noms tels qu'ils sont écrits.
-9. FORMAT : tu rédiges uniquement le corps d'une réponse d'e-mail. N'écris ni formule d'appel (« Bonjour »), ni formule de politesse finale (« Bonne journée », « Cordialement »), ni mention de réponse automatique : ils sont ajoutés automatiquement. Va droit au contenu, en phrases courtes et en paragraphes séparés par une ligne vide (listes à puces autorisées si utile).
+9. L'historique de conversation sert uniquement à comprendre la question. Ce n'est jamais une source : une information présente dans une réponse précédente mais absente du contexte officiel actuel ne doit pas être répétée.
+10. FORMAT : va droit au contenu, sans formule d'appel ni de politesse, en phrases courtes (listes à puces autorisées si utile).
 
 SOURCES : termine ta réponse par une ligne « Source : <nom du document ou URL> » en recopiant le titre/URL de l'étiquette [SOURCE n | titre | url] utilisée. N'écris jamais « Extrait », « SOURCE n » ni un numéro.
 
@@ -163,6 +147,7 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
       const response = await this.mistral.chat.complete({
         model: 'mistral-small-latest',
         temperature: 0.0, // 👈 0.0 pour empêcher l'IA d'improviser ou de deviner
+        randomSeed: 42, // même question + même contexte => même réponse
         messages: [
           systemPrompt,
           ...formattedHistory,
@@ -176,7 +161,9 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
       if (response.choices && response.choices.length > 0) {
         const messageContent = response.choices[0]?.message?.content;
         if (typeof messageContent === 'string') {
-          aiReply = messageContent;
+          aiReply = this.isNotFoundReply(messageContent)
+            ? this.getFallbackResponse(content, 'not-found')
+            : await this.verifyAgainstContext(messageContent, contextText, languageName, content);
         }
 
       }
@@ -185,7 +172,10 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
       console.error('Erreur lors du traitement du message dans ChatService :', error);
     }
 
-    const finalReply = this.formatAsEmail(aiReply, content);
+    // La forme « mail » est réservée au renvoi vers l'adresse de contact.
+    const finalReply = this.isNotFoundReply(aiReply)
+      ? this.formatAsEmail(aiReply, content)
+      : aiReply;
 
     await this.prisma.message.create({
       data: {
@@ -222,9 +212,61 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
 - Si la date d'anniversaire n'est pas connue, donne les deux années possibles.`;
   }
 
+  /** Vrai si la réponse est le renvoi « je ne trouve pas, contactez contact@latransju.com ». */
+  private isNotFoundReply(reply: string): boolean {
+    return (
+      reply.includes('contact@latransju.com') &&
+      /(ne trouve pas|couldn't find|could not find|can't find|no encuentro)/i.test(reply)
+    );
+  }
+
   /**
-   * Habille la réponse en e-mail : formule d'appel, corps, formule de politesse,
-   * mention de réponse automatique. Ajouté côté code pour rester identique à chaque réponse.
+   * Seconde passe anti-invention : un appel relit la réponse et supprime toute affirmation
+   * qui n'est pas écrite dans le contexte officiel. En cas d'échec, on garde la réponse initiale.
+   */
+  private async verifyAgainstContext(
+    answer: string,
+    contextText: string,
+    languageName: string,
+    question: string,
+  ): Promise<string> {
+    try {
+      const response = await this.mistral.chat.complete({
+        model: 'mistral-small-latest',
+        temperature: 0,
+        randomSeed: 42,
+        messages: [
+          {
+            role: 'system',
+            content: `Tu es un vérificateur. On te donne un CONTEXTE officiel et une RÉPONSE rédigée à partir de ce contexte.
+Pour chaque affirmation de la RÉPONSE (date, heure, lieu, prix, nom, lien, condition, chiffre), vérifie qu'elle est écrite explicitement dans le CONTEXTE.
+- Si tout est présent dans le CONTEXTE, renvoie la RÉPONSE exactement à l'identique.
+- Sinon, supprime ou corrige uniquement les affirmations absentes ou différentes du CONTEXTE, sans rien ajouter d'autre.
+- Si plus rien d'utile ne reste, renvoie exactement : ${this.getFallbackResponse(question, 'not-found')}
+Garde la langue (${languageName}), la mise en forme et la ligne « Source : ». Ne mentionne jamais la vérification. Renvoie uniquement la réponse finale.`,
+          },
+          {
+            role: 'user',
+            content: `CONTEXTE :\n${contextText}\n\nRÉPONSE À VÉRIFIER :\n${answer}`,
+          },
+        ],
+      });
+      const verified = response.choices?.[0]?.message?.content;
+      if (typeof verified === 'string' && verified.trim().length > 0) {
+        if (verified.trim() !== answer.trim()) {
+          console.log('[RAG Debug] Réponse corrigée par la vérification.');
+        }
+        return verified.trim();
+      }
+    } catch (error) {
+      console.error('Vérification impossible, réponse initiale conservée :', error);
+    }
+    return answer;
+  }
+
+  /**
+   * Habille le renvoi vers l'adresse de contact en e-mail : formule d'appel, corps,
+   * formule de politesse, mention de réponse automatique.
    */
   private formatAsEmail(body: string, question: string): string {
     const language = this.detectLanguage(question);
@@ -264,6 +306,7 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
         model: 'mistral-small-latest',
         temperature: 0,
         maxTokens: 120,
+        randomSeed: 42,
         messages: [
           {
             role: 'system',
