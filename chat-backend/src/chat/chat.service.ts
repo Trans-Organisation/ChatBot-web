@@ -3,7 +3,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { VectorService } from '../vector/vector.service.js';
 import { WebScraperService } from '../ingestion/web-scraper.service.js';
 import { DISCIPLINE_LABELS, normalizeDiscipline } from '../ingestion/discipline.util.js';
-import { detectEdition, isOutdatedEdition } from '../ingestion/edition.util.js';
+import { currentEdition, detectEdition, isOutdatedEdition } from '../ingestion/edition.util.js';
 import { Mistral } from '@mistralai/mistralai';
 
 @Injectable()
@@ -121,6 +121,16 @@ Ne mélange jamais les règlements entre les différentes épreuves. Si la quest
           : `L'utilisateur consulte actuellement la section ${sectionLabel}.
 Priorise les informations de cet événement (${sectionLabel}) en cas de question ambiguë (matériel obligatoire, dates, dossards, barrières horaires, tarifs), et ne mélange jamais les règlements entre les différentes épreuves.`;
 
+      const today = new Date();
+      const todayText = today.toLocaleDateString('fr-FR', {
+        timeZone: 'Europe/Paris',
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      });
+      const ageHint = this.buildAgeHint(`${content} ${ragQuery}`, today);
+
       const systemPrompt = {
         role: 'system' as const,
         content: `Tu es l'assistant officiel de l'événement sportif La Transju'.
@@ -129,6 +139,9 @@ LANGUE DE RÉPONSE OBLIGATOIRE : ${languageName}.
 Réponds entièrement dans cette langue, même si le contexte ou l'historique est dans une autre langue.
 N'utilise jamais le français si LANGUE DE RÉPONSE vaut English ou Spanish.
 Réponds de façon directe et utile, sans traduire les noms propres, URLs, devises ou nombres.
+DATE DU JOUR : ${todayText}. C'est la seule date actuelle valable : ne te fie jamais à ta propre notion de l'année en cours.
+CALCULS : pour tout calcul (âge, année de naissance, durée, écart de dates, total), ne calcule pas de tête. Utilise en priorité les « Calculs vérifiés » fournis dans le message utilisateur ; sinon pose l'opération pas à pas avant de donner le résultat, à partir de la DATE DU JOUR ci-dessus.
+
 RÈGLES DE FIABILITÉ (priorité absolue) :
 1. Réponds uniquement avec des informations écrites explicitement dans le contexte fourni. N'utilise jamais tes connaissances générales.
 2. N'invente, ne déduis et ne complète rien : pas de date, d'heure, de lieu, de prix, de nom, de lien ou de condition qui ne figure pas mot pour mot dans le contexte. Ne combine pas deux extraits pour en tirer une conclusion non écrite.
@@ -155,7 +168,7 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
           ...formattedHistory,
           {
             role: 'user' as const,
-            content: `LANGUE DE RÉPONSE : ${languageName}\nQuestion : ${content}${ragQuery !== content ? `\nQuestion reformulée : ${ragQuery}` : ''}\n\nContexte officiel à utiliser :\n${contextText}`,
+            content: `LANGUE DE RÉPONSE : ${languageName}\nQuestion : ${content}${ragQuery !== content ? `\nQuestion reformulée : ${ragQuery}` : ''}${ageHint}\n\nContexte officiel à utiliser :\n${contextText}`,
           },
         ],
       });
@@ -185,6 +198,28 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
     return {
       reply: finalReply,
     };
+  }
+
+  /**
+   * Pré-calcule l'année de naissance quand l'utilisateur donne un âge (« mon fils a 8 ans »).
+   * Les LLM se trompent sur ce type d'arithmétique et ne connaissent pas la date du jour.
+   */
+  private buildAgeHint(text: string, today: Date): string {
+    const match = text.match(/(?<!\d)(\d{1,2})\s*(ans|an|years?\s*old|años|año)\b/i);
+    if (!match) return '';
+    const age = Number(match[1]);
+    if (age < 1 || age > 99) return '';
+
+    const year = Number(
+      today.toLocaleDateString('en-CA', { timeZone: 'Europe/Paris', year: 'numeric' }),
+    );
+    const edition = currentEdition();
+    const afterBirthday = year - age;
+    const beforeBirthday = year - age - 1;
+    return `\n\nCalculs vérifiés (à utiliser tels quels, ne pas recalculer) :
+- Nous sommes en ${year}. Une personne de ${age} ans est née en ${afterBirthday} si son anniversaire de ${year} est déjà passé, sinon en ${beforeBirthday}.
+- Âge atteint pendant l'année ${edition} : ${edition - afterBirthday} ans si née en ${afterBirthday}, ${edition - beforeBirthday} ans si née en ${beforeBirthday}.
+- Si la date d'anniversaire n'est pas connue, donne les deux années possibles.`;
   }
 
   /**
