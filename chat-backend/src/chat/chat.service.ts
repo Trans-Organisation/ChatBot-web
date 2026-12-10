@@ -138,6 +138,7 @@ RÈGLES DE FIABILITÉ (priorité absolue) :
 6. Fais particulièrement attention au nom du document source (ex. Marathon, Trail, Transjurassienne) : n'applique jamais la règle d'une épreuve à une autre épreuve.
 7. Ne confonds jamais le Marathon Franco-Suisse (Reglement-Marathon-Franco-Suisse.pdf) avec le parcours 42 km de La Transju' Trail (Reglement-Trail-2027.pdf). Si la question porte sur « le Marathon », appuie-toi en priorité sur Reglement-Marathon-Franco-Suisse.pdf.
 8. Reste concis et reprends les chiffres, dates et noms tels qu'ils sont écrits.
+9. FORMAT : tu rédiges uniquement le corps d'une réponse d'e-mail. N'écris ni formule d'appel (« Bonjour »), ni formule de politesse finale (« Bonne journée », « Cordialement »), ni mention de réponse automatique : ils sont ajoutés automatiquement. Va droit au contenu, en phrases courtes et en paragraphes séparés par une ligne vide (listes à puces autorisées si utile).
 
 SOURCES : termine ta réponse par une ligne « Source : <nom du document ou URL> » en recopiant le titre/URL de l'étiquette [SOURCE n | titre | url] utilisée. N'écris jamais « Extrait », « SOURCE n » ni un numéro.
 
@@ -171,17 +172,41 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
       console.error('Erreur lors du traitement du message dans ChatService :', error);
     }
 
+    const finalReply = this.formatAsEmail(aiReply, content);
+
     await this.prisma.message.create({
       data: {
-        content: aiReply,
+        content: finalReply,
         sender: 'ai',
         sessionId,
       },
     });
 
     return {
-      reply: aiReply,
+      reply: finalReply,
     };
+  }
+
+  /**
+   * Habille la réponse en e-mail : formule d'appel, corps, formule de politesse,
+   * mention de réponse automatique. Ajouté côté code pour rester identique à chaque réponse.
+   */
+  private formatAsEmail(body: string, question: string): string {
+    const language = this.detectLanguage(question);
+    const text = {
+      fr: { hello: 'Bonjour,', bye: 'Bonne journée.', auto: '(Ceci est une réponse automatique)' },
+      en: { hello: 'Hello,', bye: 'Have a nice day.', auto: '(This is an automated response)' },
+      es: { hello: 'Hola,', bye: 'Que tenga un buen día.', auto: '(Esta es una respuesta automática)' },
+    }[language];
+
+    // Retire une éventuelle formule d'appel ou de politesse ajoutée malgré la consigne.
+    const cleaned = body
+      .trim()
+      .replace(/^(bonjour|hello|hi|hola)[^\n]*\n+/i, '')
+      .replace(/\n+(bonne journée|cordialement|bien cordialement|have a nice day|best regards|que tenga un buen día|saludos)[^\n]*$/i, '')
+      .trim();
+
+    return `${text.hello}\n\n${cleaned}\n\n${text.bye}\n\n*${text.auto}*`;
   }
 
   /**
