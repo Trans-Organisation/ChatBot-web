@@ -117,14 +117,18 @@ export class VectorService implements OnModuleInit {
     `;
 
     this.logger.log(`📄 Début de l'ingestion : ${filePath} (discipline: ${discipline})`);
-    const dataBuffer = fs.readFileSync(filePath);
-    const pdfData = await pdf(dataBuffer);
+    // Les fichiers .md / .txt servent de compléments texte aux PDF (ex. tableaux présents
+    // uniquement sous forme d'image dans le PDF, donc illisibles par pdf-parse).
+    const isTextFile = /\.(md|txt)$/i.test(fileName);
+    const text = isTextFile
+      ? fs.readFileSync(filePath, 'utf8')
+      : (await pdf(fs.readFileSync(filePath))).text;
 
-    if (!pdfData.text || pdfData.text.trim().length === 0) {
+    if (!text || text.trim().length === 0) {
       throw new Error(`Impossible d'extraire du texte du PDF : ${fileName}`);
     }
 
-    const chunks = splitTextIntoChunks(pdfData.text, 1200, 200);
+    const chunks = splitTextIntoChunks(text, 1200, 200);
     this.logger.log(`✂️ ${chunks.length} chunks générés pour '${fileName}'.`);
 
     for (let i = 0; i < chunks.length; i++) {
@@ -162,7 +166,7 @@ export class VectorService implements OnModuleInit {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
         const entryPath = path.join(directory, entry.name);
         if (entry.isDirectory()) visit(entryPath);
-        else if (entry.isFile() && entry.name.toLowerCase().endsWith('.pdf')) {
+        else if (entry.isFile() && /\.(pdf|md|txt)$/i.test(entry.name)) {
           files.add(path.resolve(entryPath));
         }
       }

@@ -5,6 +5,14 @@ import { DISCIPLINE_LABELS, normalizeDiscipline } from '../ingestion/discipline.
 import { currentEdition, detectEdition, isOutdatedEdition } from '../ingestion/edition.util.js';
 import { Mistral } from '@mistralai/mistralai';
 
+interface ContextSource {
+  label: string;
+  content: string;
+}
+
+/** Interrompt le flux normal quand la réponse est déjà construite sans appel au modèle. */
+class SkipGeneration extends Error {}
+
 @Injectable()
 export class ChatService {
   private mistral: Mistral;
@@ -47,6 +55,13 @@ export class ChatService {
         content: msg.content,
       }));
 
+      // « Où vois-tu ça ? » : on ne relance pas de recherche, on montre le passage
+      // sur lequel s'appuyait la réponse précédente (ou on dit honnêtement qu'il n'y en avait pas).
+      if (this.isSourceQuestion(content)) {
+        aiReply = this.explainPreviousSource(formattedHistory, content);
+        throw new SkipGeneration();
+      }
+
       // Réécrit la question en question autonome (résout « et le jeudi ? », « et pour les enfants ? »…)
       // pour que la recherche ne dépende plus d'une concaténation brute de l'historique.
       const ragQuery = await this.rewriteQuestion(content, formattedHistory, sectionLabel);
@@ -85,16 +100,12 @@ export class ChatService {
       if (validChunks.length === 0) {
         aiReply = this.getFallbackResponse(content, 'not-found');
       } else {
-        const contextText = validChunks
-          .map((chunk, index) => {
-            const title = chunk.metadata?.title ?? chunk.metadata?.fileName ?? '';
-            const source =
-              chunk.metadata?.url ??
-              chunk.metadata?.filePath ??
-              chunk.metadata?.source ??
-              'document officiel';
-            return `[SOURCE ${index + 1} | ${title} | ${source}]\n${chunk.content}`;
-          })
+        const sources: ContextSource[] = validChunks.map((chunk) => ({
+          label: this.sourceLabel(chunk.metadata),
+          content: chunk.content,
+        }));
+        const contextText = sources
+          .map((source, index) => `[SOURCE ${index + 1} | ${source.label}]\n${source.content}`)
           .join('\n---\n');
 
       const disciplineInstruction =
@@ -137,17 +148,21 @@ RÈGLES DE FIABILITÉ (priorité absolue) :
 9. L'historique de conversation sert uniquement à comprendre la question. Ce n'est jamais une source : une information présente dans une réponse précédente mais absente du contexte officiel actuel ne doit pas être répétée.
 10. FORMAT : va droit au contenu, sans formule d'appel ni de politesse, en phrases courtes (listes à puces autorisées si utile).
 
-SOURCES : termine ta réponse par une ligne « Source : <nom du document ou URL> » en recopiant le titre/URL de l'étiquette [SOURCE n | titre | url] utilisée. N'écris jamais « Extrait », « SOURCE n » ni un numéro.
+11. Si la réponse dépend d'une information que tu n'as pas (ex. l'année de naissance exacte), présente chaque cas possible tel qu'écrit dans le contexte, ou demande la précision.
 
-Si l'information demandée est totalement absente du contexte, réponds dans la langue de la question avec l'équivalent de :
-"Désolé, je ne trouve pas cette information dans les documents officiels. Pour toute question, n'hésitez pas à contacter l'organisation par e-mail à : contact@latransju.com"
-Ne renvoie pas cette réponse de secours si le contexte contient la réponse, même si elle se trouve dans un tableau ou une liste.`,
+FORMAT DE SORTIE OBLIGATOIRE : un objet JSON, rien d'autre :
+{"found": true|false, "answer": "<ta réponse>", "citations": [{"source": <numéro n de l'étiquette [SOURCE n]>, "quote": "<passage recopié mot pour mot>"}]}
+- "citations" : 1 à 3 passages COPIÉS EXACTEMENT, caractère pour caractère, depuis le contexte, qui prouvent chaque information de "answer". Ne reformule jamais une citation.
+- Chaque chiffre, date, heure, distance ou prix de "answer" doit apparaître dans une des citations.
+- "answer" ne contient ni la source, ni les citations, ni « SOURCE n » : elles sont affichées automatiquement.
+- Si l'information demandée est absente du contexte : {"found": false, "answer": "", "citations": []}.`,
       };
 
       const response = await this.mistral.chat.complete({
         model: 'mistral-small-latest',
         temperature: 0.0, // 👈 0.0 pour empêcher l'IA d'improviser ou de deviner
         randomSeed: 42, // même question + même contexte => même réponse
+        responseFormat: { type: 'json_object' },
         messages: [
           systemPrompt,
           ...formattedHistory,
@@ -161,15 +176,20 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
       if (response.choices && response.choices.length > 0) {
         const messageContent = response.choices[0]?.message?.content;
         if (typeof messageContent === 'string') {
-          aiReply = this.isNotFoundReply(messageContent)
-            ? this.getFallbackResponse(content, 'not-found')
-            : await this.verifyAgainstContext(messageContent, contextText, languageName, content);
+          aiReply = this.buildCheckedReply(
+            messageContent,
+            sources,
+            `${content} ${ragQuery} ${ageHint} ${todayText}`,
+            content,
+          );
         }
 
       }
     }
   } catch (error) {
-      console.error('Erreur lors du traitement du message dans ChatService :', error);
+      if (!(error instanceof SkipGeneration)) {
+        console.error('Erreur lors du traitement du message dans ChatService :', error);
+      }
     }
 
     // La forme « mail » est réservée au renvoi vers l'adresse de contact.
@@ -221,47 +241,120 @@ Ne renvoie pas cette réponse de secours si le contexte contient la réponse, m�
   }
 
   /**
-   * Seconde passe anti-invention : un appel relit la réponse et supprime toute affirmation
-   * qui n'est pas écrite dans le contexte officiel. En cas d'échec, on garde la réponse initiale.
+   * Contrôle anti-invention fait par le code (pas par l'IA) :
+   * 1. chaque citation doit exister mot pour mot dans la source annoncée ;
+   * 2. chaque nombre de la réponse doit figurer dans une citation validée (ou dans la question).
+   * Si la réponse ne passe pas, on n'affiche que les passages validés du document, sinon le renvoi au contact.
    */
-  private async verifyAgainstContext(
-    answer: string,
-    contextText: string,
-    languageName: string,
+  private buildCheckedReply(
+    rawJson: string,
+    sources: ContextSource[],
+    allowedNumbersText: string,
     question: string,
-  ): Promise<string> {
+  ): string {
+    const notFound = this.getFallbackResponse(question, 'not-found');
+    let parsed: { found?: unknown; answer?: unknown; citations?: unknown };
     try {
-      const response = await this.mistral.chat.complete({
-        model: 'mistral-small-latest',
-        temperature: 0,
-        randomSeed: 42,
-        messages: [
-          {
-            role: 'system',
-            content: `Tu es un vérificateur. On te donne un CONTEXTE officiel et une RÉPONSE rédigée à partir de ce contexte.
-Pour chaque affirmation de la RÉPONSE (date, heure, lieu, prix, nom, lien, condition, chiffre), vérifie qu'elle est écrite explicitement dans le CONTEXTE.
-- Si tout est présent dans le CONTEXTE, renvoie la RÉPONSE exactement à l'identique.
-- Sinon, supprime ou corrige uniquement les affirmations absentes ou différentes du CONTEXTE, sans rien ajouter d'autre.
-- Si plus rien d'utile ne reste, renvoie exactement : ${this.getFallbackResponse(question, 'not-found')}
-Garde la langue (${languageName}), la mise en forme et la ligne « Source : ». Ne mentionne jamais la vérification. Renvoie uniquement la réponse finale.`,
-          },
-          {
-            role: 'user',
-            content: `CONTEXTE :\n${contextText}\n\nRÉPONSE À VÉRIFIER :\n${answer}`,
-          },
-        ],
-      });
-      const verified = response.choices?.[0]?.message?.content;
-      if (typeof verified === 'string' && verified.trim().length > 0) {
-        if (verified.trim() !== answer.trim()) {
-          console.log('[RAG Debug] Réponse corrigée par la vérification.');
-        }
-        return verified.trim();
-      }
-    } catch (error) {
-      console.error('Vérification impossible, réponse initiale conservée :', error);
+      parsed = JSON.parse(rawJson);
+    } catch {
+      console.warn('[RAG Check] JSON invalide, renvoi au contact.');
+      return notFound;
     }
-    return answer;
+
+    const answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
+    if (parsed.found !== true || !answer) return notFound;
+
+    const citations = (Array.isArray(parsed.citations) ? parsed.citations : [])
+      .map((c: any) => ({ index: Number(c?.source) - 1, quote: String(c?.quote ?? '').trim() }))
+      .filter(({ index, quote }) => {
+        const source = sources[index];
+        const ok =
+          !!source &&
+          quote.length >= 8 &&
+          this.normalizeForMatch(source.content).includes(this.normalizeForMatch(quote));
+        if (!ok) console.warn('[RAG Check] Citation introuvable dans la source :', quote.slice(0, 120));
+        return ok;
+      });
+
+    if (citations.length === 0) {
+      console.warn('[RAG Check] Aucune citation vérifiable, renvoi au contact.');
+      return notFound;
+    }
+
+    const allowedNumbers = new Set(
+      [...citations.map((c) => c.quote), allowedNumbersText].flatMap((text) => this.extractNumbers(text)),
+    );
+    const unknownNumbers = this.extractNumbers(answer).filter((n) => !allowedNumbers.has(n));
+
+    const quotesBlock = citations.map((c) => `> « ${c.quote.replace(/\s+/g, ' ')} »`).join('\n>\n');
+    const sourceNames = [...new Set(citations.map((c) => sources[c.index]!.label))].join(', ');
+    const footer = `${quotesBlock}\n\n*Source : ${sourceNames}*`;
+
+    if (unknownNumbers.length > 0) {
+      console.warn('[RAG Check] Nombres non justifiés par les citations :', unknownNumbers);
+      return `Voici ce qu'indiquent les documents officiels à ce sujet :\n\n${footer}`;
+    }
+
+    return `${answer}\n\n${footer}`;
+  }
+
+  private sourceLabel(metadata: any): string {
+    return (
+      metadata?.fileName ??
+      metadata?.title ??
+      metadata?.url ??
+      metadata?.filePath ??
+      'document officiel'
+    );
+  }
+
+  private normalizeForMatch(text: string): string {
+    return text
+      .toLocaleLowerCase('fr-FR')
+      .normalize('NFD')
+      .replace(/\p{Diacritic}/gu, '')
+      .replace(/[’‘`´]/g, "'")
+      .replace(/[«»“”"]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /** Nombres d'un texte, « 3,6 » et « 3.6 » considérés identiques ; « 14h00 » donne 14 et 00. */
+  private extractNumbers(text: string): string[] {
+    return (text.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => n.replace(',', '.'));
+  }
+
+  private isSourceQuestion(question: string): boolean {
+    return /(o[uù]\s+(est[- ]ce\s+que\s+)?(tu\s+)?(vois|voit|voix|as[- ]?tu\s+(vu|trouv|lu)|tu\s+as\s+(vu|trouv|lu)|trouves?\s+(tu|[cç]a)|lis|lit)|d'o[uù]\s+(vient|sort|tiens)|quelle\s+est\s+(ta|la|votre)\s+source|ta\s+source|tes\s+sources|prouve|where\s+did\s+you\s+(see|find|get)|what('s|\s+is)\s+your\s+source)/i.test(
+      question,
+    );
+  }
+
+  private explainPreviousSource(
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+    question: string,
+  ): string {
+    const language = this.detectLanguage(question);
+    const previous = [...history].reverse().find((msg) => msg.role === 'assistant')?.content ?? '';
+    const evidence = previous
+      .split('\n')
+      .filter((line) => line.startsWith('>') || line.startsWith('*Source :'))
+      .map((line) => (line.startsWith('*Source :') ? `\n${line}` : line))
+      .join('\n')
+      .trim();
+
+    if (evidence) {
+      return language === 'en'
+        ? `My previous answer is based on this passage from the official documents:\n\n${evidence}`
+        : language === 'es'
+          ? `Mi respuesta anterior se basa en este pasaje de los documentos oficiales:\n\n${evidence}`
+          : `Ma réponse précédente s'appuie sur ce passage des documents officiels :\n\n${evidence}`;
+    }
+    return language === 'en'
+      ? 'My previous answer was not based on a verifiable passage of the official documents: please do not rely on it. For any question, please contact the organization at contact@latransju.com.'
+      : language === 'es'
+        ? 'Mi respuesta anterior no se basaba en un pasaje verificable de los documentos oficiales: no la tenga en cuenta. Para cualquier pregunta, contacte con la organización en contact@latransju.com.'
+        : "Ma réponse précédente ne s'appuyait sur aucun passage vérifiable des documents officiels : merci de ne pas en tenir compte. Pour toute question, contactez l'organisation à : contact@latransju.com.";
   }
 
   /**
